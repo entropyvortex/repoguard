@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+
+      - name: Run shellcheck
+        run: shellcheck repoguard install.sh
+
+  smoke:
+    name: Smoke test
+    runs-on: ubuntu-latest
+    needs: shellcheck
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure dependencies present
+        run: |
+          for dep in bash curl jq awk sed tr; do
+            command -v "$dep" >/dev/null || { echo "missing $dep"; exit 1; }
+          done
+
+      - name: repoguard --version
+        run: |
+          output=$(./repoguard --version)
+          echo "$output"
+          echo "$output" | grep -Eq '^RepoGuard [0-9]+\.[0-9]+\.[0-9]+$'
+
+      - name: repoguard --help
+        run: ./repoguard --help

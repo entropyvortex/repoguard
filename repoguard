@@ -1,0 +1,906 @@
+#!/usr/bin/env bash
+# =============================================================================
+# RepoGuard v0.4.0
+# -----------------------------------------------------------------------------
+# Single-file AI-powered repository safety checker. Intended to be audited in
+# a single sitting by a human or an agent -- keep it that way.
+#
+# Dependencies: bash 4+, curl, jq, awk, sed, tr (all standard on developer
+# machines; the script aborts at startup if any are missing).
+#
+# Privacy: `repoguard check` sends public repository metadata plus README and
+# a small set of manifest files to the LLM endpoint you configure (default:
+# https://api.x.ai/v1). Nothing else leaves your machine. Your API key is
+# stored in ~/.config/repoguard/config.json with mode 600.
+#
+# License: MIT (see LICENSE in the repository root).
+# =============================================================================
+
+set -euo pipefail
+
+# ------------------------------- Constants ----------------------------------
+
+readonly VERSION="0.4.0"
+readonly CONFIG_DIR="${REPOGUARD_CONFIG_DIR:-${HOME}/.config/repoguard}"
+readonly CONFIG_FILE="${REPOGUARD_CONFIG_FILE:-${CONFIG_DIR}/config.json}"
+readonly DEFAULT_BASE_URL="https://api.x.ai/v1"
+readonly DEFAULT_MODEL="grok-4"
+readonly DEFAULT_WARN_THRESHOLD=40
+readonly DEFAULT_ABORT_THRESHOLD=70
+
+# Exit codes. Stable contract for CI pipelines and the git wrapper.
+readonly EXIT_OK=0       # Safe
+readonly EXIT_WARN=1     # score >= warn threshold
+readonly EXIT_ABORT=2    # score >= abort threshold OR hard failure
+readonly EXIT_USAGE=64
+readonly EXIT_CONFIG=78
+
+# --------------------------- Mutable globals --------------------------------
+
+VERBOSE=0
+JSON_OUTPUT=0
+NON_INTERACTIVE=0
+
+RED='' GREEN='' YELLOW='' BLUE='' NC=''
+
+# ----------------------------- Dependencies ---------------------------------
+
+for _cmd in bash curl jq awk sed tr mktemp; do
+  if ! command -v "$_cmd" >/dev/null 2>&1; then
+    printf 'ERROR: required command not found: %s\n' "$_cmd" >&2
+    exit "$EXIT_CONFIG"
+  fi
+done
+
+# ------------------------------ Logging -------------------------------------
+
+setup_colors() {
+  # Respect the NO_COLOR convention (https://no-color.org) and --non-interactive.
+  # Also strip colors when stdout is not a TTY so redirected output is clean.
+  if [[ $NON_INTERACTIVE -eq 1 || -n "${NO_COLOR:-}" || ! -t 1 ]]; then
+    RED='' GREEN='' YELLOW='' BLUE='' NC=''
+  else
+    RED=$'\033[0;31m'
+    GREEN=$'\033[0;32m'
+    YELLOW=$'\033[1;33m'
+    BLUE=$'\033[0;34m'
+    NC=$'\033[0m'
+  fi
+}
+
+# All status/log helpers write to stderr. stdout is reserved for data the
+# caller actually asked for (the JSON verdict, the version string, the
+# status report, etc.), so redirects and pipes see clean output.
+die()     { printf '%sERROR:%s %s\n' "$RED" "$NC" "$1" >&2; exit "${2:-$EXIT_USAGE}"; }
+info()    { [[ $VERBOSE -eq 1 ]] && printf '%sINFO:%s %s\n'  "$BLUE"  "$NC" "$1" >&2 || true; }
+debug()   { [[ $VERBOSE -eq 1 ]] && printf '%sDEBUG:%s %s\n' "$BLUE"  "$NC" "$1" >&2 || true; }
+success() { printf '%s✓%s %s\n'  "$GREEN"  "$NC" "$1" >&2; }
+warning() { printf '%s!%s %s\n'  "$YELLOW" "$NC" "$1" >&2; }
+
+# --------------------------- Sanitization -----------------------------------
+
+# Strip control bytes (ESC, BEL, backspace, etc.) from model-supplied text so
+# that a malicious README fed to the LLM cannot emit ANSI escapes or terminal
+# injection sequences into the local report. Tab (\011), LF (\012), CR (\015)
+# are preserved.
+sanitize_text() {
+  tr -d '\001-\010\013\014\016-\037\177'
+}
+
+# ---------------------------- System prompt ---------------------------------
+
+SYSTEM_PROMPT=$(cat <<'PROMPT'
+You are RepoGuard, a paranoid security auditor specialized in 2025-2026
+software supply-chain attacks.
+
+Pay very close attention to:
+- security_and_analysis features disabled (red flag)
+- archived status
+- old pushed_at / updated_at
+- open Dependabot PR count
+- SECURITY.md presence and quality
+- public security advisories
+- install scripts, postinstall hooks, telemetry, obfuscated code
+- fake-star heuristics: discrepancy between stars and real activity
+
+Respond with raw JSON ONLY. Do not wrap it in markdown code fences. Do not
+emit any text before or after the JSON object. Conform to this exact schema:
+
+{
+  "risk_score": <integer 0-100>,
+  "verdict": "Safe" | "Warning" | "Danger",
+  "red_flags": ["bullet 1", "bullet 2"],
+  "explanation": "one clear paragraph for a developer",
+  "recommended_action": "Proceed" | "Review code manually" | "ABORT - high risk"
+}
+PROMPT
+)
+
+# ------------------------------- Usage --------------------------------------
+
+usage() {
+  cat <<EOF
+RepoGuard ${VERSION} -- AI-powered repository safety checker
+
+USAGE:
+  repoguard check <url> [--json] [--non-interactive] [--verbose|-v]
+  repoguard setup
+  repoguard enable-git-wrapper
+  repoguard disable-git-wrapper
+  repoguard status
+  repoguard -h | --help
+  repoguard -v | --version
+
+PROVIDER SUPPORT:
+  GitHub only. GitLab / Bitbucket URLs are rejected with a clear error until
+  provider parity lands.
+
+ENVIRONMENT:
+  GITHUB_TOKEN        If set, used for authenticated GitHub API calls. Raises
+                      the anonymous 60/hour rate limit to 5000/hour.
+  NO_COLOR            If set (any value), disables ANSI colors.
+  REPOGUARD_CONFIG_DIR / REPOGUARD_CONFIG_FILE
+                      Override the default config location.
+
+PRIVACY:
+  'repoguard check' transmits public repository metadata, README, and a small
+  set of manifest files (package.json, setup.py, pyproject.toml, etc.) to the
+  LLM endpoint you configured during setup. No private repositories are ever
+  fetched. Your API key is stored locally in ${CONFIG_FILE} (mode 600).
+
+EXIT CODES:
+  0   Safe
+  1   Warning (score >= warn threshold)
+  2   Abort  (score >= abort threshold, or a hard error such as a failed API)
+  64  Usage error
+  78  Configuration error
+EOF
+}
+
+# ---------------------------- URL parsing -----------------------------------
+
+# Parse a git/web URL into (host, owner/repo). Handles:
+#   - https://github.com/owner/repo
+#   - https://github.com/owner/repo.git
+#   - https://github.com/owner/repo/tree/main/subdir
+#   - https://github.com/owner/repo/pull/42
+#   - git@github.com:owner/repo.git
+#   - ssh://git@github.com/owner/repo.git
+#   - github.com/owner/repo (no scheme)
+#
+# Emits two lines on success (host, then owner/repo) and returns 0.
+# Returns 1 if the input cannot be parsed into at least host + owner + repo.
+parse_git_url() {
+  local raw="$1"
+  local url="$raw"
+
+  # Trim leading/trailing whitespace.
+  url="${url#"${url%%[![:space:]]*}"}"
+  url="${url%"${url##*[![:space:]]}"}"
+
+  # Drop trailing slash and .git suffix.
+  url="${url%/}"
+  url="${url%.git}"
+
+  # Normalize scheme variants.
+  if [[ "$url" == git@*:* ]]; then
+    # SCP-style SSH: git@host:owner/repo -> host/owner/repo. Note that SCP-
+    # style does not support ports -- the first `:` is always the separator.
+    url="${url#git@}"
+    url="${url/://}"
+  elif [[ "$url" == ssh://git@* ]]; then
+    # URL-style SSH: ssh://git@host[:PORT]/owner/repo -> host/owner/repo.
+    # Strip :PORT explicitly with a regex capture; a naive substitution would
+    # turn the port number into part of the path.
+    url="${url#ssh://git@}"
+    if [[ "$url" =~ ^([^:/]+):[0-9]+/(.*)$ ]]; then
+      url="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+    fi
+  else
+    url="${url#https://}"
+    url="${url#http://}"
+    url="${url#git://}"
+    url="${url#ssh://}"
+  fi
+
+  # Drop query / fragment.
+  url="${url%%\?*}"
+  url="${url%%\#*}"
+
+  # Drop known path suffixes for web URLs (tree/blob/pull/issues/etc).
+  url=$(printf '%s' "$url" \
+    | sed -E 's#/(tree|blob|commit|commits|pull|pulls|issues|releases|actions|wiki|compare|raw|archive|tags|branches|settings|network|graphs)(/.*)?$##')
+
+  # Now expect "host/owner/repo" (optionally deeper for GitLab subgroups).
+  local host owner_repo
+  host="${url%%/*}"
+  owner_repo="${url#*/}"
+
+  # Reject if we don't have both a host and an owner/repo.
+  if [[ -z "$host" || "$host" == "$url" || -z "$owner_repo" || "$owner_repo" != */* ]]; then
+    return 1
+  fi
+
+  # Strict allowlist on what can appear in a repo path. This keeps shell
+  # metacharacters and whitespace out of any string we later interpolate into
+  # a URL.
+  if [[ ! "$owner_repo" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+    return 1
+  fi
+
+  # For GitHub we want exactly owner/repo; trim any extra trailing segments
+  # that slipped past the suffix stripper (defense in depth).
+  if [[ "$host" == "github.com" ]]; then
+    owner_repo=$(printf '%s' "$owner_repo" | awk -F/ '{print $1"/"$2}')
+  fi
+
+  printf '%s\n%s\n' "$host" "$owner_repo"
+}
+
+# --------------------------- GitHub fetchers --------------------------------
+
+# Issue an authenticated GitHub API call if GITHUB_TOKEN is set, otherwise
+# fall back to anonymous access. `curl -fsSL` ensures non-2xx responses become
+# a non-zero exit so callers can detect failure.
+gh_curl() {
+  local url="$1"
+  local -a headers=(
+    -H "Accept: application/vnd.github.v3+json"
+    -H "User-Agent: repoguard/${VERSION}"
+  )
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    headers+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+  fi
+  curl -fsSL --max-time 15 "${headers[@]}" "$url" 2>/dev/null
+}
+
+gh_raw() {
+  local url="$1"
+  local -a headers=(-H "User-Agent: repoguard/${VERSION}")
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    headers+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+  fi
+  curl -fsSL --max-time 15 "${headers[@]}" "$url" 2>/dev/null
+}
+
+# Fetch all repository data in parallel into a temp directory, then assemble
+# the prompt context on stdout. Temp dir is cleaned up unconditionally.
+fetch_repo_data_github() {
+  local repo="$1"
+  local tmpdir rc=0
+  tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/repoguard.XXXXXX") || return 1
+
+  info "Fetching metadata and manifests in parallel..."
+
+  # Launch all fetches in parallel. Individual failures are tolerated -- an
+  # empty file just means that piece of context is missing from the prompt.
+  gh_curl "https://api.github.com/repos/${repo}" \
+    > "$tmpdir/meta" 2>/dev/null &
+  gh_curl "https://api.github.com/repos/${repo}/pulls?state=open&per_page=30" \
+    > "$tmpdir/pulls" 2>/dev/null &
+  gh_curl "https://api.github.com/repos/${repo}/security-advisories?per_page=5" \
+    > "$tmpdir/advisories" 2>/dev/null &
+
+  local -a files=(
+    "README.md"
+    "SECURITY.md"
+    "package.json"
+    "setup.py"
+    "pyproject.toml"
+    "requirements.txt"
+    ".github/workflows/main.yml"
+    ".github/workflows/ci.yml"
+    "install.sh"
+    "postinstall.js"
+  )
+
+  # NOTE: we use `i=$((i+1))` (or pre-increment `((++i))`) rather than the
+  # post-increment `((i++))`. Under `set -e`, `((i++))` exits non-zero when
+  # the pre-increment value is 0 (the arithmetic expression evaluates to
+  # the old value), which would kill the first iteration of this loop.
+  local i=0 f slug
+  for f in "${files[@]}"; do
+    slug="${f//\//__}"
+    gh_raw "https://raw.githubusercontent.com/${repo}/HEAD/${f}" \
+      > "$tmpdir/file_${i}_${slug}" 2>/dev/null &
+    i=$((i + 1))
+  done
+
+  wait || true
+
+  # Assemble the context blob for the LLM.
+  {
+    printf '=== METADATA + SECURITY ===\n'
+    if [[ -s "$tmpdir/meta" ]]; then
+      cat "$tmpdir/meta"
+    else
+      printf '(failed to fetch metadata -- repository may be private, deleted, or rate-limited)\n'
+      rc=1
+    fi
+    printf '\n\n=== OPEN DEPENDABOT PRS ===\n'
+    if [[ -s "$tmpdir/pulls" ]]; then
+      local dbot
+      dbot=$(jq '[.[] | select(.user.login | test("dependabot"; "i"))] | length' \
+        < "$tmpdir/pulls" 2>/dev/null || echo "unknown")
+      printf '%s open Dependabot PRs\n' "$dbot"
+    else
+      printf '(pulls endpoint unavailable)\n'
+    fi
+    printf '\n=== PUBLIC SECURITY ADVISORIES ===\n'
+    if [[ -s "$tmpdir/advisories" ]]; then
+      local adv
+      adv=$(jq 'length' < "$tmpdir/advisories" 2>/dev/null || echo "unknown")
+      printf '%s public advisories\n' "$adv"
+    else
+      printf '(advisories endpoint unavailable)\n'
+    fi
+    local j=0 fn
+    for f in "${files[@]}"; do
+      slug="${f//\//__}"
+      fn="$tmpdir/file_${j}_${slug}"
+      if [[ -s "$fn" ]]; then
+        printf '\n=== FILE: %s ===\n' "$f"
+        # Cap each file at 20 KB so a huge README cannot blow the prompt.
+        head -c 20480 "$fn"
+        printf '\n'
+      fi
+      j=$((j + 1))
+    done
+  }
+
+  rm -rf "$tmpdir"
+  return "$rc"
+}
+
+# ------------------------------- LLM call -----------------------------------
+
+call_llm() {
+  local context="$1"
+  local payload
+  payload=$(jq -n \
+    --arg s "$SYSTEM_PROMPT" \
+    --arg u "Repository to analyze:\n$context" \
+    --arg m "$MODEL" \
+    '{model: $m, temperature: 0.2, max_tokens: 1024,
+      messages: [{role:"system", content:$s}, {role:"user", content:$u}]}')
+
+  local resp http_code body
+  if ! resp=$(curl -sS --max-time 60 -w '\n%{http_code}' \
+                -X POST "$BASE_URL/chat/completions" \
+                -H "Content-Type: application/json" \
+                -H "Authorization: Bearer $API_KEY" \
+                -d "$payload" 2>&1); then
+    printf 'LLM request failed at the network layer: %s\n' "$resp" >&2
+    return 1
+  fi
+
+  http_code=$(printf '%s' "$resp" | tail -n1)
+  body=$(printf '%s' "$resp" | sed '$d')
+
+  if [[ "$http_code" != "200" ]]; then
+    printf 'LLM API returned HTTP %s\n' "$http_code" >&2
+    [[ $VERBOSE -eq 1 ]] && printf '%s\n' "$body" >&2
+    return 1
+  fi
+
+  # Extract assistant text; strip any markdown code fences the model added
+  # despite instructions so downstream jq parsing never fails on them.
+  printf '%s' "$body" \
+    | jq -r '.choices[0].message.content // empty' \
+    | sed -E '/^[[:space:]]*```[A-Za-z]*[[:space:]]*$/d'
+}
+
+# ----------------------------- Commands -------------------------------------
+
+# Load config from $CONFIG_FILE, validate it, and populate the BASE_URL,
+# API_KEY, MODEL, WARN_THRESHOLD, and ABORT_THRESHOLD globals. Dies with
+# EXIT_CONFIG if required fields are missing.
+check_load_config() {
+  [[ -f "$CONFIG_FILE" ]] || die "No config found. Run 'repoguard setup' first." "$EXIT_CONFIG"
+
+  BASE_URL=$(jq  -r '.base_url // empty'                                          "$CONFIG_FILE" 2>/dev/null || true)
+  API_KEY=$(jq   -r '.api_key  // empty'                                          "$CONFIG_FILE" 2>/dev/null || true)
+  MODEL=$(jq     -r '.model    // empty'                                          "$CONFIG_FILE" 2>/dev/null || true)
+  WARN_THRESHOLD=$(jq  -r ".risk_threshold_warn  // ${DEFAULT_WARN_THRESHOLD}"   "$CONFIG_FILE" 2>/dev/null || echo "$DEFAULT_WARN_THRESHOLD")
+  ABORT_THRESHOLD=$(jq -r ".risk_threshold_abort // ${DEFAULT_ABORT_THRESHOLD}"  "$CONFIG_FILE" 2>/dev/null || echo "$DEFAULT_ABORT_THRESHOLD")
+
+  [[ -z "$API_KEY"  ]] && die "API key missing in config. Run 'repoguard setup'." "$EXIT_CONFIG"
+  [[ -z "$BASE_URL" ]] && BASE_URL="$DEFAULT_BASE_URL"
+  [[ -z "$MODEL"    ]] && MODEL="$DEFAULT_MODEL"
+
+  # Hardening: refuse control characters in the API key so a hand-edited
+  # config can't smuggle a second header into the LLM request.
+  if printf '%s' "$API_KEY" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    die "API key contains control characters. Re-run 'repoguard setup'." "$EXIT_CONFIG"
+  fi
+}
+
+# Emit the human-readable verdict for a validated LLM JSON response on
+# stdout. Only called when --json is NOT set.
+check_emit_report() {
+  local resp="$1" score="$2" verdict="$3" expl="$4" action="$5"
+
+  printf '\n'
+  case "$verdict" in
+    Safe)    printf '%s[SAFE]%s    (%s/100)\n' "$GREEN"  "$NC" "$score" ;;
+    Warning) printf '%s[WARNING]%s (%s/100)\n' "$YELLOW" "$NC" "$score" ;;
+    Danger)  printf '%s[DANGER]%s  (%s/100)\n' "$RED"    "$NC" "$score" ;;
+    *)       printf '%s[UNKNOWN]%s (%s/100)\n' "$RED"    "$NC" "$score" ;;
+  esac
+  printf '%sExplanation:%s %s\n' "$BLUE" "$NC" "$expl"
+  [[ -n "$action" ]] && printf '%sRecommended:%s %s\n' "$BLUE" "$NC" "$action"
+  printf '\n%sRed flags:%s\n' "$YELLOW" "$NC"
+
+  local flags
+  flags=$(printf '%s' "$resp" | jq -r '.red_flags[]? // empty' | sanitize_text | sed 's/^/  - /')
+  if [[ -n "$flags" ]]; then
+    printf '%s\n\n' "$flags"
+  else
+    printf '  (none)\n\n'
+  fi
+}
+
+# Exit the script with the documented contract: 0 safe, 1 warn, 2 abort.
+# Called as the last thing in cmd_check. A non-integer score (e.g. model
+# returned a float or string) is normalized to 0 so the comparison is safe.
+check_exit_by_score() {
+  local score="$1" warn="$2" abort="$3"
+  if ! [[ "$score" =~ ^[0-9]+$ ]]; then
+    score=0
+  fi
+  if   (( score >= abort )); then exit "$EXIT_ABORT"
+  elif (( score >= warn  )); then exit "$EXIT_WARN"
+  else                             exit "$EXIT_OK"
+  fi
+}
+
+cmd_check() {
+  # --- 1. Argument parsing ------------------------------------------------
+  local url=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --json)            JSON_OUTPUT=1 ;;
+      --non-interactive) NON_INTERACTIVE=1 ;;
+      --verbose|-v)      VERBOSE=1 ;;
+      --)                shift; url="${1:-}"; break ;;
+      -*)                die "Unknown option: $1" "$EXIT_USAGE" ;;
+      *)
+        if [[ -z "$url" ]]; then
+          url="$1"
+        else
+          die "Only one URL allowed" "$EXIT_USAGE"
+        fi
+        ;;
+    esac
+    shift || true
+  done
+
+  setup_colors
+  [[ -z "$url" ]] && die "Missing repository URL" "$EXIT_USAGE"
+
+  # --- 2. Load configuration ---------------------------------------------
+  check_load_config
+
+  # --- 3. Parse URL, confirm provider -------------------------------------
+  local parsed host repo
+  if ! parsed=$(parse_git_url "$url"); then
+    die "Could not parse repository URL: $url" "$EXIT_USAGE"
+  fi
+  host=$(printf '%s' "$parsed" | sed -n 1p)
+  repo=$(printf '%s' "$parsed" | sed -n 2p)
+  if [[ "$host" != "github.com" ]]; then
+    die "Only github.com is currently supported (got: $host)." "$EXIT_USAGE"
+  fi
+
+  # --- 4. Fetch + LLM call -----------------------------------------------
+  info "Analyzing $host/$repo"
+  local ctx
+  if ! ctx=$(fetch_repo_data_github "$repo"); then
+    die "Failed to fetch repository data for $repo" "$EXIT_ABORT"
+  fi
+
+  info "Calling LLM ($MODEL via $BASE_URL)..."
+  local resp
+  if ! resp=$(call_llm "$ctx"); then
+    die "LLM call failed" "$EXIT_ABORT"
+  fi
+  [[ -z "$resp" ]] && die "LLM returned an empty response" "$EXIT_ABORT"
+
+  if ! printf '%s' "$resp" | jq -e . >/dev/null 2>&1; then
+    [[ $VERBOSE -eq 1 ]] && printf '%s\n' "$resp" >&2
+    die "LLM returned a non-JSON response" "$EXIT_ABORT"
+  fi
+
+  # --- 5. Extract fields and emit the report -----------------------------
+  local score verdict expl action
+  score=$(printf   '%s' "$resp" | jq -r '.risk_score         // 0')
+  verdict=$(printf '%s' "$resp" | jq -r '.verdict            // "Unknown"')
+  expl=$(printf    '%s' "$resp" | jq -r '.explanation        // ""' | sanitize_text)
+  action=$(printf  '%s' "$resp" | jq -r '.recommended_action // ""' | sanitize_text)
+
+  if [[ $JSON_OUTPUT -eq 1 ]]; then
+    printf '%s\n' "$resp"
+  else
+    check_emit_report "$resp" "$score" "$verdict" "$expl" "$action"
+  fi
+
+  # --- 6. Exit with the documented contract ------------------------------
+  check_exit_by_score "$score" "$WARN_THRESHOLD" "$ABORT_THRESHOLD"
+}
+
+cmd_setup() {
+  setup_colors
+  mkdir -p "$CONFIG_DIR"
+  chmod 700 "$CONFIG_DIR"
+
+  printf '%s=== RepoGuard Setup ===%s\n' "$BLUE" "$NC"
+
+  local base_url model api_key warn abort
+  read -rp "Base URL [${DEFAULT_BASE_URL}]: " base_url
+  base_url="${base_url:-$DEFAULT_BASE_URL}"
+
+  read -rp "Model [${DEFAULT_MODEL}]: " model
+  model="${model:-$DEFAULT_MODEL}"
+
+  read -rs -p "API Key (hidden): " api_key
+  printf '\n'
+  [[ -z "$api_key" ]] && die "API key cannot be empty" "$EXIT_CONFIG"
+
+  read -rp "Warn threshold [${DEFAULT_WARN_THRESHOLD}]: " warn
+  warn="${warn:-$DEFAULT_WARN_THRESHOLD}"
+  read -rp "Abort threshold [${DEFAULT_ABORT_THRESHOLD}]: " abort
+  abort="${abort:-$DEFAULT_ABORT_THRESHOLD}"
+
+  [[ "$warn"  =~ ^[0-9]+$ ]] || die "Warn threshold must be an integer"  "$EXIT_USAGE"
+  [[ "$abort" =~ ^[0-9]+$ ]] || die "Abort threshold must be an integer" "$EXIT_USAGE"
+  (( abort >= warn )) || die "Abort threshold must be >= warn threshold" "$EXIT_USAGE"
+
+  # Build JSON via jq so embedded quotes, backslashes, or newlines in the key
+  # or URL can never produce invalid config. Write under umask 077 so the
+  # file is created with mode 600 from the start (no race window).
+  (
+    umask 077
+    jq -n \
+      --arg base_url "$base_url" \
+      --arg api_key  "$api_key"  \
+      --arg model    "$model"    \
+      --argjson warn  "$warn"    \
+      --argjson abort "$abort"   \
+      '{base_url:$base_url, api_key:$api_key, model:$model,
+        risk_threshold_warn:$warn, risk_threshold_abort:$abort}' \
+      > "$CONFIG_FILE"
+  )
+  chmod 600 "$CONFIG_FILE"
+
+  success "Configuration saved to ${CONFIG_FILE} (mode 600)"
+  info    "RepoGuard will send requests to ${base_url} using your API key."
+}
+
+# -------------------- Git wrapper (enable / disable) -----------------------
+#
+# The wrapper intercepts `git clone <url>` and runs repoguard first. It must:
+#   1. Find the real system git at install time and hardcode the absolute
+#      path into the wrapper. Doing this at runtime is unreliable and risks
+#      recursive self-invocation.
+#   2. Work on macOS (Homebrew: /opt/homebrew/bin/git or /usr/local/bin/git),
+#      Linux (/usr/bin/git), Nix, and distro-installed git.
+#   3. Skip exactly when the command is not a clone, so day-to-day git usage
+#      is unaffected.
+#   4. Respect the repoguard exit code: abort the clone only on EXIT_ABORT.
+
+# Marker string written into the wrapper so we can (a) detect it later in
+# `status` / `disable-git-wrapper` and (b) avoid picking it up as the "real"
+# git when re-enabling.
+readonly WRAPPER_MARKER="# RepoGuard wrapper marker -- do not remove"
+
+# Paired markers surrounding the PATH block we append to the user's rc file.
+# disable-git-wrapper uses these to remove exactly the lines we added without
+# touching anything else in the rc file.
+readonly PATH_MARKER_BEGIN="# >>> repoguard git-wrapper PATH >>>"
+readonly PATH_MARKER_END="# <<< repoguard git-wrapper PATH <<<"
+
+find_real_git() {
+  local candidate
+  # Probe common absolute locations in order of preference. This works on
+  # fresh installs where no PATH mutation has happened yet.
+  local -a candidates=(
+    "/opt/homebrew/bin/git"      # macOS Apple Silicon Homebrew
+    "/usr/local/bin/git"          # macOS Intel Homebrew / common install
+    "/usr/bin/git"                # Linux distro
+    "/bin/git"                    # minimal systems
+    "/home/linuxbrew/.linuxbrew/bin/git"  # Linuxbrew
+  )
+  for candidate in "${candidates[@]}"; do
+    if [[ -x "$candidate" ]] && ! grep -q "$WRAPPER_MARKER" "$candidate" 2>/dev/null; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+
+  # Fall back to a PATH search using the system PATH (ignoring user mutations)
+  # so the wrapper never discovers itself.
+  local sys_path found
+  sys_path=$(getconf PATH 2>/dev/null || echo "/usr/bin:/bin:/usr/local/bin")
+  found=$(PATH="$sys_path" command -v git 2>/dev/null || true)
+  if [[ -n "$found" && -x "$found" ]] && ! grep -q "$WRAPPER_MARKER" "$found" 2>/dev/null; then
+    printf '%s\n' "$found"
+    return 0
+  fi
+  return 1
+}
+
+# Pick the shell rc file that corresponds to the user's login shell, so
+# enable-git-wrapper and disable-git-wrapper always touch the same file.
+# Returns an empty string for fish (which has a different config layout).
+rcfile_for_shell() {
+  case "${SHELL:-}" in
+    */zsh)  printf '%s\n' "$HOME/.zshrc"  ;;
+    */fish) printf '%s\n' "" ;;
+    *)      printf '%s\n' "$HOME/.bashrc" ;;
+  esac
+}
+
+# Return the shell command that rebuilds the command-hash cache in the
+# *current* shell. Adding or removing ~/.local/bin/git from the filesystem
+# does not evict bash's or zsh's internal hash table, so the next `git`
+# invocation after enable/disable would call the stale path without this.
+hash_refresh_cmd() {
+  case "${SHELL:-}" in
+    */zsh)  printf '%s\n' "rehash"  ;;
+    */fish) printf '%s\n' "exec \$SHELL" ;;
+    *)      printf '%s\n' "hash -r" ;;
+  esac
+}
+
+# Print the "to activate in this shell, run ..." block to stderr. Used by
+# both enable-git-wrapper and disable-git-wrapper so the message is
+# consistent and always visible regardless of how stdout is redirected.
+print_shell_refresh_hint() {
+  local label="$1"
+  local refresh_cmd
+  refresh_cmd=$(hash_refresh_cmd)
+  {
+    printf '\n%s%s%s\n' "$BLUE" "$label" "$NC"
+    printf '  %s\n' "$refresh_cmd"
+    printf '%sOr just open a new shell / run:%s exec $SHELL\n' "$BLUE" "$NC"
+  } >&2
+}
+
+# Remove the PATH block we added to the given rc file, identified by the
+# PATH_MARKER_BEGIN / PATH_MARKER_END sentinels. Portable across BSD and
+# GNU tooling -- no `sed -i` (which differs between the two).
+# Returns 0 if a block was removed, 1 if nothing matched.
+remove_path_block() {
+  local rcfile="$1"
+  [[ -f "$rcfile" ]] || return 1
+  grep -Fq "$PATH_MARKER_BEGIN" "$rcfile" 2>/dev/null || return 1
+
+  local tmp
+  tmp=$(mktemp "${TMPDIR:-/tmp}/repoguard.rc.XXXXXX")
+  awk -v b="$PATH_MARKER_BEGIN" -v e="$PATH_MARKER_END" '
+    index($0, b) == 1 { skip=1; next }
+    index($0, e) == 1 { skip=0; next }
+    !skip { print }
+  ' "$rcfile" > "$tmp"
+
+  # Preserve the original file mode when possible; fall back to 0644.
+  local mode
+  mode=$(stat -c '%a' "$rcfile" 2>/dev/null || stat -f '%Lp' "$rcfile" 2>/dev/null || echo "644")
+  chmod "$mode" "$tmp" 2>/dev/null || true
+  mv "$tmp" "$rcfile"
+  return 0
+}
+
+# Resolve the absolute path of this running script so we can reference it
+# from the generated wrapper. Follows symlinks without relying on GNU
+# `readlink -f` (BSD / macOS does not ship with it).
+resolve_self() {
+  local src="${BASH_SOURCE[0]:-$0}"
+  while [[ -L "$src" ]]; do
+    local link
+    link=$(readlink "$src")
+    if [[ "$link" == /* ]]; then
+      src="$link"
+    else
+      src="$(cd "$(dirname "$src")" >/dev/null && pwd)/$link"
+    fi
+  done
+  printf '%s\n' "$(cd "$(dirname "$src")" >/dev/null && pwd)/$(basename "$src")"
+}
+
+cmd_enable_git_wrapper() {
+  setup_colors
+  local wrapper_dir="$HOME/.local/bin"
+  local wrapper="$wrapper_dir/git"
+  mkdir -p "$wrapper_dir"
+
+  local real_git self
+  if ! real_git=$(find_real_git); then
+    die "Could not locate the real git binary outside $wrapper_dir. Install git first." "$EXIT_CONFIG"
+  fi
+  self=$(resolve_self)
+
+  info "Real git:   $real_git"
+  info "repoguard:  $self"
+
+  # Template absolute paths into the wrapper at install time. Single-quoted
+  # heredoc would preserve literal $variables, but we need the expansions for
+  # REAL_GIT and REPOGUARD, so we use an unquoted heredoc and escape the
+  # runtime variables with backslashes.
+  cat > "$wrapper" <<WRAPPER
+#!/usr/bin/env bash
+${WRAPPER_MARKER}
+# Installed on $(date -u '+%Y-%m-%dT%H:%M:%SZ')
+set -euo pipefail
+
+REAL_GIT="${real_git}"
+REPOGUARD="${self}"
+
+if [[ "\${1:-}" == "clone" ]]; then
+  # Find the first positional after 'clone' that looks like a remote URL.
+  # A remote URL must contain either a scheme (\`://\`) or an SCP-style
+  # separator (\`user@host:path\`). This skips flags (-*), flag values like
+  # \`1\` after \`--depth\`, \`origin\` after \`-o\`, and local paths.
+  url=""
+  for arg in "\${@:2}"; do
+    case "\$arg" in
+      -*)          ;;  # flag
+      *://*)       url="\$arg"; break ;;  # scheme URL
+      *@*:*)       url="\$arg"; break ;;  # SCP-style SSH
+      *)           ;;  # flag value, local path, or something else -- skip
+    esac
+  done
+
+  if [[ -n "\$url" ]]; then
+    printf '[repoguard] Checking %s before clone...\\n' "\$url" >&2
+    set +e
+    "\$REPOGUARD" check --non-interactive "\$url"
+    rc=\$?
+    set -e
+    case "\$rc" in
+      0) : ;;  # Safe
+      1) printf '[repoguard] Warning (rc=1) -- proceeding with clone.\\n' >&2 ;;
+      2) printf '[repoguard] ABORT (rc=2) -- clone refused.\\n' >&2; exit 1 ;;
+      *) printf '[repoguard] Unexpected rc=%s -- proceeding with clone.\\n' "\$rc" >&2 ;;
+    esac
+  fi
+fi
+
+exec "\$REAL_GIT" "\$@"
+WRAPPER
+
+  chmod +x "$wrapper"
+  success "Git wrapper installed at $wrapper"
+  success "Delegating non-clone git calls to $real_git"
+
+  # Add ~/.local/bin to PATH in the user's rc file, but do not `source` it --
+  # sourcing an interactive rc from inside a non-interactive script is a
+  # reliability nightmare under `set -e`. The marker pair lets
+  # disable-git-wrapper remove exactly this block later.
+  local rcfile
+  rcfile=$(rcfile_for_shell)
+
+  if [[ -z "$rcfile" ]]; then
+    warning "Detected fish shell. Add this line to ~/.config/fish/config.fish manually:"
+    printf '  set -gx PATH $HOME/.local/bin $PATH\n'
+  elif [[ -f "$rcfile" ]] && grep -Fq "$PATH_MARKER_BEGIN" "$rcfile"; then
+    info "PATH block already managed by repoguard in $rcfile"
+  elif [[ -f "$rcfile" ]] && grep -Fq '.local/bin' "$rcfile"; then
+    info "PATH already contains ~/.local/bin in $rcfile (not modifying)"
+  else
+    {
+      printf '\n%s\n' "$PATH_MARKER_BEGIN"
+      printf '# Added by: repoguard enable-git-wrapper\n'
+      printf '# Remove with: repoguard disable-git-wrapper\n'
+      printf 'export PATH="$HOME/.local/bin:$PATH"\n'
+      printf '%s\n' "$PATH_MARKER_END"
+    } >> "$rcfile"
+    success "Added ~/.local/bin to PATH in $rcfile"
+  fi
+
+  # PATH status report -- note that even if both of these pass, bash/zsh
+  # have the old `git` path cached in their command hash. The refresh hint
+  # below covers both the "PATH needs updating" and "hash needs clearing"
+  # cases with one instruction.
+  if [[ ":$PATH:" == *":$wrapper_dir:"* ]] && [[ "$(command -v git 2>/dev/null)" == "$wrapper" ]]; then
+    success "Wrapper is first on PATH for this shell: $wrapper"
+  fi
+
+  # Always show the refresh hint on enable. The wrapper is a fresh file, so
+  # even if PATH is correct, the current shell's command-hash cache still
+  # points at the old git binary until it's cleared.
+  print_shell_refresh_hint "To activate in this shell, run:"
+}
+
+cmd_disable_git_wrapper() {
+  setup_colors
+  local wrapper="$HOME/.local/bin/git"
+  local removed_wrapper=0 removed_path=0
+
+  if [[ -f "$wrapper" ]] && grep -Fq "$WRAPPER_MARKER" "$wrapper" 2>/dev/null; then
+    rm -f "$wrapper"
+    success "Git wrapper removed from $wrapper"
+    removed_wrapper=1
+  else
+    warning "No RepoGuard git wrapper found at $wrapper"
+  fi
+
+  # Remove exactly the PATH block we added on enable, matched by sentinels.
+  # Never touch a PATH line the user wrote themselves.
+  local rcfile
+  rcfile=$(rcfile_for_shell)
+  if [[ -n "$rcfile" ]] && remove_path_block "$rcfile"; then
+    success "Removed repoguard PATH block from $rcfile"
+    removed_path=1
+  elif [[ -n "$rcfile" && -f "$rcfile" ]]; then
+    info "No repoguard PATH block found in $rcfile (nothing to clean)"
+  fi
+
+  # The current shell still has $HOME/.local/bin in its $PATH (inherited at
+  # login) and has the old wrapper path cached in the command hash.
+  # Removing the file does not evict the cache, so the next `git` call in
+  # this shell would try to exec a missing file without this refresh.
+  if (( removed_wrapper == 1 || removed_path == 1 )); then
+    print_shell_refresh_hint "To finish cleanup in this shell, run:"
+  fi
+}
+
+cmd_status() {
+  setup_colors
+  printf 'RepoGuard v%s\n' "$VERSION"
+
+  printf 'Config:       %s' "$CONFIG_FILE"
+  if [[ -f "$CONFIG_FILE" ]]; then
+    printf '  %s(exists)%s\n' "$GREEN" "$NC"
+  else
+    printf '  %s(missing -- run: repoguard setup)%s\n' "$YELLOW" "$NC"
+  fi
+
+  local wrapper="$HOME/.local/bin/git"
+  if [[ -f "$wrapper" ]] && grep -Fq "$WRAPPER_MARKER" "$wrapper" 2>/dev/null; then
+    printf 'Wrapper:      %s  %s(installed)%s\n' "$wrapper" "$GREEN" "$NC"
+    local active_git
+    active_git=$(command -v git 2>/dev/null || echo "(not found)")
+    if [[ "$active_git" == "$wrapper" ]]; then
+      printf 'Active git:   %s%s%s\n' "$GREEN" "$active_git" "$NC"
+    else
+      printf 'Active git:   %s%s%s  (wrapper not first in PATH)\n' "$YELLOW" "$active_git" "$NC"
+    fi
+  else
+    printf 'Wrapper:      %snot installed%s\n' "$YELLOW" "$NC"
+  fi
+
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    printf 'GITHUB_TOKEN: %sset%s (authenticated API, 5000 calls/hour)\n' "$GREEN" "$NC"
+  else
+    printf 'GITHUB_TOKEN: %sunset%s (anonymous, 60 calls/hour)\n' "$YELLOW" "$NC"
+  fi
+}
+
+# ------------------------------ Dispatch ------------------------------------
+
+main() {
+  # Pre-scan for --verbose so info() works during dispatch.
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --verbose|-v) VERBOSE=1 ;;
+      --non-interactive) NON_INTERACTIVE=1 ;;
+    esac
+  done
+
+  setup_colors
+
+  case "${1:-}" in
+    check)                shift; cmd_check "$@" ;;
+    setup)                shift || true; cmd_setup ;;
+    enable-git-wrapper)   shift || true; cmd_enable_git_wrapper ;;
+    disable-git-wrapper)  shift || true; cmd_disable_git_wrapper ;;
+    status)               shift || true; cmd_status ;;
+    -h|--help|help|'')    usage ;;
+    -v|--version|version) printf 'RepoGuard %s\n' "$VERSION" ;;
+    *)                    die "Unknown command: ${1}. Run 'repoguard --help'." "$EXIT_USAGE" ;;
+  esac
+}
+
+main "$@"
