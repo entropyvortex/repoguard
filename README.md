@@ -1,11 +1,19 @@
 # RepoGuard
 
-**🛡️ One more defense before you `git clone`.**
+** One more defense (or attempt of) before you `git clone`.**
 
 In 2026, stars are fake, READMEs are polished, and malware hides in
 `postinstall` scripts. RepoGuard uses an OpenAI-compatible LLM (xAI Grok by
 default) to analyze a repository **before** you clone it — giving you a
 risk score, red flags, and a plain-English explanation in seconds.
+
+**This is an experimental ouroboros.**
+
+It can catch malicious repos… but a clever attacker can also prompt-inject it.
+
+**Not production-ready. Pure experiment.**
+
+Hate something? Fork it and send a PR. Empty criticism is just noise.
 
 ## Philosophy
 
