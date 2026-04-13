@@ -80,6 +80,7 @@ add_path_line() {
     printf '\n%s\n' "$PATH_MARKER_BEGIN"
     printf '# Added by: repoguard install.sh\n'
     printf '# Remove with: repoguard disable-git-wrapper\n'
+    # shellcheck disable=SC2016 # literal rcfile line, $HOME must stay unexpanded
     printf 'export PATH="$HOME/.local/bin:$PATH"\n'
     printf '%s\n' "$PATH_MARKER_END"
   } >> "$rcfile"
@@ -89,11 +90,13 @@ add_path_line() {
 case "${SHELL:-}" in
   */zsh)  add_path_line "$HOME/.zshrc"  ;;
   */fish) printf 'Detected fish. Add this to ~/.config/fish/config.fish manually:\n'
+          # shellcheck disable=SC2016 # literal fish syntax shown to the user
           printf '  set -gx PATH $HOME/.local/bin $PATH\n' ;;
   *)      add_path_line "$HOME/.bashrc" ;;
 esac
 
 printf '\nNext steps:\n'
+# shellcheck disable=SC2016 # literal shell syntax shown to the user
 printf '  1. Open a new shell (or run: exec $SHELL)\n'
 printf '  2. repoguard setup\n'
 printf '  3. repoguard enable-git-wrapper   (optional, see README)\n'

@@ -72,8 +72,8 @@ setup_colors() {
 # caller actually asked for (the JSON verdict, the version string, the
 # status report, etc.), so redirects and pipes see clean output.
 die()     { printf '%sERROR:%s %s\n' "$RED" "$NC" "$1" >&2; exit "${2:-$EXIT_USAGE}"; }
-info()    { [[ $VERBOSE -eq 1 ]] && printf '%sINFO:%s %s\n'  "$BLUE"  "$NC" "$1" >&2 || true; }
-debug()   { [[ $VERBOSE -eq 1 ]] && printf '%sDEBUG:%s %s\n' "$BLUE"  "$NC" "$1" >&2 || true; }
+info()    { if [[ $VERBOSE -eq 1 ]]; then printf '%sINFO:%s %s\n'  "$BLUE" "$NC" "$1" >&2; fi; }
+debug()   { if [[ $VERBOSE -eq 1 ]]; then printf '%sDEBUG:%s %s\n' "$BLUE" "$NC" "$1" >&2; fi; }
 success() { printf '%s✓%s %s\n'  "$GREEN"  "$NC" "$1" >&2; }
 warning() { printf '%s!%s %s\n'  "$YELLOW" "$NC" "$1" >&2; }
 
@@ -662,6 +662,7 @@ print_shell_refresh_hint() {
   {
     printf '\n%s%s%s\n' "$BLUE" "$label" "$NC"
     printf '  %s\n' "$refresh_cmd"
+    # shellcheck disable=SC2016 # literal shell syntax shown to the user
     printf '%sOr just open a new shell / run:%s exec $SHELL\n' "$BLUE" "$NC"
   } >&2
 }
@@ -782,6 +783,7 @@ WRAPPER
 
   if [[ -z "$rcfile" ]]; then
     warning "Detected fish shell. Add this line to ~/.config/fish/config.fish manually:"
+    # shellcheck disable=SC2016 # literal fish syntax shown to the user
     printf '  set -gx PATH $HOME/.local/bin $PATH\n'
   elif [[ -f "$rcfile" ]] && grep -Fq "$PATH_MARKER_BEGIN" "$rcfile"; then
     info "PATH block already managed by repoguard in $rcfile"
@@ -792,6 +794,7 @@ WRAPPER
       printf '\n%s\n' "$PATH_MARKER_BEGIN"
       printf '# Added by: repoguard enable-git-wrapper\n'
       printf '# Remove with: repoguard disable-git-wrapper\n'
+      # shellcheck disable=SC2016 # literal rcfile line, $HOME must stay unexpanded
       printf 'export PATH="$HOME/.local/bin:$PATH"\n'
       printf '%s\n' "$PATH_MARKER_END"
     } >> "$rcfile"
