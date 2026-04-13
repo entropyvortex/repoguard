@@ -1,6 +1,6 @@
 # RepoGuard
 
-** One more defense (or attempt of) before you `git clone`.**
+**One more defense (or attempt of) before you `git clone`.**
 
 In 2026, stars are fake, READMEs are polished, and malware hides in
 `postinstall` scripts. RepoGuard uses an OpenAI-compatible LLM (xAI Grok by
